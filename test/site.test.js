@@ -1,0 +1,36 @@
+import { test } from 'node:test'; import assert from 'node:assert/strict';
+import site from '../server/site.js'; import { boot, fakeAI } from './helpers.js';
+const CASE = { type: 'labor', title: '積欠加班費', description: '雇主從今年三月起沒有給付加班費，我有打卡紀錄和班表可以證明。', city: '新竹市', ai_consent: false };
+const PROFILE = { license_no: '測試字第1號', city: '新竹市', specialties: ['labor'], years: 5, accepting: true };
+async function verified(t, email) { const l = await t.user('lawyer', email); await l.put('/api/lawyer/profile', PROFILE); const id = (await l.get('/api/session')).data.user.id; await t.admin.post(`/api/admin/lawyers/${id}`, { decision: 'verified' }); l.id = id; return l; }
+test('完整流程：評估、委託、接案、訊息、結案、評價', async () => { const t = await boot(site); try {
+  const c = await t.user('client'), l = await t.user('lawyer', 'l1@site.test'), other = await t.user('client', 'c2@site.test');
+  assert.equal((await c.post('/api/cases', { ...CASE, description: '太短' })).data.fields.description, '事情經過至少 20 個字');
+  const id = (await c.post('/api/cases', CASE)).data.id; const U = `/api/cases/${id}`;
+  assert.equal((await other.get(U)).status, 404); assert.equal((await t.admin.get(U)).status, 403);
+  await l.put('/api/lawyer/profile', PROFILE); assert.equal((await c.get('/api/lawyers')).data.length, 0, '未審核不公開');
+  const lid = (await l.get('/api/session')).data.user.id;
+  assert.equal((await t.admin.post(`/api/admin/lawyers/${lid}`, { decision: 'rejected' })).status, 400);
+  await t.admin.post(`/api/admin/lawyers/${lid}`, { decision: 'verified' }); assert.equal((await c.get('/api/lawyers?type=labor&city=' + encodeURIComponent('新竹市'))).data.length, 1);
+  assert.equal((await c.post(U + '/messages', { text: '你好' })).status, 409);
+  assert.equal((await c.post(U + '/requests', { lawyer_id: lid })).status, 201); assert.equal((await c.post(U + '/requests', { lawyer_id: lid })).status, 409);
+  const r = (await l.get('/api/lawyer/requests')).data[0]; assert.equal(r.client_name, undefined); assert.equal((await l.get(U)).status, 404, '接案前看不到案件');
+  assert.equal((await l.post(`/api/lawyer/requests/${r.id}`, { decision: 'accepted' })).data.caseId, id);
+  assert.equal((await l.post(U + '/messages', { text: '請提供班表' })).status, 201); assert.equal((await c.get(U)).data.messages[0].text, '請提供班表');
+  const f = (await c.upload(U + '/files', '班表.pdf', Buffer.from('%PDF-1.4'))).data; assert.equal((await l.get(f.url)).status, 200); assert.equal((await other.get(f.url)).status, 404); assert.equal((await t.admin.get(f.url)).status, 404); assert.equal((await l.del(`${U}/files/${f.id}`)).status, 404);
+  assert.equal((await c.post(U + '/review', { rating: 5 })).status, 409); await c.post(U + '/close'); assert.equal((await c.post(U + '/messages', { text: 'x' })).status, 409);
+  assert.equal((await c.post(U + '/review', { rating: 5, text: '清楚' })).status, 200); assert.equal((await c.get('/api/lawyers/' + lid)).data.rating, 5);
+} finally { await t.stop(); } });
+test('兩位律師同時接案只有一位成功', async () => { const t = await boot(site); try { const c = await t.user('client'); const a = await verified(t, 'a@site.test'), b = await verified(t, 'b@site.test'); const id = (await c.post('/api/cases', CASE)).data.id;
+  for (const l of [a, b]) await c.post(`/api/cases/${id}/requests`, { lawyer_id: l.id });
+  const rs = await Promise.all([a, b].map(async (l) => l.post(`/api/lawyer/requests/${(await l.get('/api/lawyer/requests')).data[0]?.id ?? 0}`, { decision: 'accepted' }))); assert.deepEqual(rs.map((r) => r.status).sort(), [200, 409]);
+} finally { await t.stop(); } });
+test('換證書字號要重新審核', async () => { const t = await boot(site); try { const l = await verified(t, 'a@site.test'); assert.equal((await l.put('/api/lawyer/profile', { ...PROFILE, bio: 'x' })).data.verified, 'verified'); assert.equal((await l.put('/api/lawyer/profile', { ...PROFILE, license_no: '另一號' })).data.verified, 'pending'); } finally { await t.stop(); } });
+test('AI 要先取得同意，且只送必要資料', async () => { const ai = fakeAI('整理結果'); const t = await boot(site, { aiClient: ai }); try { const c = await t.user('client'); const id = (await c.post('/api/cases', CASE)).data.id;
+  assert.equal((await c.post(`/api/cases/${id}/ai`, { kind: 'advice' })).data.code, 'AI_CONSENT'); assert.equal(ai.calls.length, 0);
+  await c.put(`/api/cases/${id}`, { ...CASE, ai_consent: true }); assert.equal((await c.post(`/api/cases/${id}/ai`, { kind: 'draft' })).data.output, '整理結果'); assert.ok(!JSON.stringify(ai.calls[0]).includes('client@site.test')); assert.equal((await c.get(`/api/cases/${id}`)).data.ai.length, 1);
+} finally { await t.stop(); } });
+test('法扶準備表與客服', async () => { const t = await boot(site); try { const c = await t.user('client'); const id = (await c.post('/api/cases', CASE)).data.id;
+  await c.put(`/api/cases/${id}/aid`, { household: 2, income: 28000, documents: ['身分證'] }); assert.equal((await c.get(`/api/cases/${id}`)).data.aid.income, 28000);
+  const k = (await c.post('/api/tickets', { subject: '登入', text: '無法登入' })).data.id; await t.admin.post(`/api/tickets/${k}/messages`, { text: '已處理' }); assert.equal((await c.get(`/api/tickets/${k}`)).data.messages.length, 2); const o = await t.user('client', 'o@site.test'); assert.equal((await o.get(`/api/tickets/${k}`)).status, 404);
+} finally { await t.stop(); } });
