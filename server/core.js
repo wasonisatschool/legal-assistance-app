@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { createAI } from './ai.js';
 import { HttpError, validate } from './http.js';
+import { CMS_SCHEMA, installCms } from './cms.js';
 
 const scrypt = promisify(crypto.scrypt);
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
@@ -31,6 +32,7 @@ const FILE_TYPES = {
 const BASE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT NOT NULL, role TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', pw TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS links(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, user_id INTEGER, action TEXT NOT NULL, target TEXT, detail TEXT, at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS ai_usage(id INTEGER PRIMARY KEY, month TEXT NOT NULL, user_id INTEGER, feature TEXT NOT NULL, input_tokens INTEGER, output_tokens INTEGER, cost REAL NOT NULL, at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL, scope TEXT NOT NULL, scope_id INTEGER, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));`;
@@ -42,7 +44,7 @@ export function createApp(site, { dataDir = 'data', aiClient, env = process.env,
   fs.mkdirSync(uploadDir, { recursive: true });
   const db = new Database(memory ? ':memory:' : path.join(dataDir, 'app.db'));
   db.pragma('journal_mode = WAL'); db.pragma('foreign_keys = ON');
-  db.exec(BASE_SCHEMA + (site.schema ?? ''));
+  db.exec(BASE_SCHEMA + (site.cms ? CMS_SCHEMA : '') + (site.schema ?? ''));
   const ai = createAI({ db, client: aiClient, env });
   const app = express();
   app.disable('x-powered-by');
@@ -134,13 +136,31 @@ export function createApp(site, { dataDir = 'data', aiClient, env = process.env,
   });
 
   const admin = need(site.adminRole);
-  api.get('/admin/users', admin, (_q, res) => res.json(db.prepare('SELECT id,email,name,role,status,created_at FROM users ORDER BY id').all()));
+  const passwordLink = (id) => { const t = crypto.randomBytes(24).toString('base64url'); db.prepare('DELETE FROM links WHERE user_id=? OR expires<?').run(id, Date.now()); db.prepare('INSERT INTO links VALUES(?,?,?)').run(sha(t), id, Date.now() + 48 * 36e5); return `/set-password#${t}`; };
+  api.post('/set-password', limit('setpw', 10, 15), async (req, res) => {
+    const b = validate(req.body, { token: { label: '連結', required: true, max: 100 }, password: userSpec.password });
+    const hash = await hashPassword(b.password);
+    const id = db.transaction(() => { const l = db.prepare("SELECT l.user_id FROM links l JOIN users u ON u.id=l.user_id WHERE l.token=? AND l.expires>? AND u.status='active'").get(sha(b.token), Date.now()); if (!l) throw new HttpError(410, '這個連結已經用過或過期，請管理員重新產生。', 'LINK');
+      db.prepare('DELETE FROM links WHERE user_id=?').run(l.user_id); db.prepare('DELETE FROM sessions WHERE user_id=?').run(l.user_id); db.prepare('UPDATE users SET pw=? WHERE id=?').run(hash, l.user_id); return l.user_id; })();
+    startSession(res, id); audit({ id }, 'user.password'); res.json({ ok: true });
+  });
+  api.post('/admin/users/:id/link', admin, (req, res) => { if (!db.prepare("SELECT 1 FROM users WHERE id=? AND status='active'").get(req.params.id)) throw new HttpError(404, '找不到啟用中的使用者。'); audit(req.user, 'user.link', req.params.id); res.json({ path: passwordLink(req.params.id) }); });
+  // 刪除帳號：清掉個人資料，保留他建立的內容
+  api.delete('/admin/users/:id', admin, (req, res) => {
+    const u = db.prepare("SELECT * FROM users WHERE id=? AND status<>'deleted'").get(req.params.id); if (!u) throw new HttpError(404, '找不到使用者。');
+    if (u.id === req.user.id) throw new HttpError(409, '不能刪除自己的帳號。');
+    db.prepare("UPDATE users SET name='已刪除的使用者',email=?,status='deleted',pw=? WHERE id=?").run(`deleted-${u.id}@invalid`, DUMMY, u.id);
+    db.prepare('DELETE FROM sessions WHERE user_id=?').run(u.id); db.prepare('DELETE FROM links WHERE user_id=?').run(u.id); audit(req.user, 'user.delete', u.id); res.json({ ok: true });
+  });
+  api.get('/admin/users', admin, (_q, res) => res.json(db.prepare("SELECT id,email,name,role,status,created_at FROM users WHERE status<>'deleted' ORDER BY id").all()));
   api.post('/admin/users', admin, async (req, res) => {
-    const b = validate(req.body, { ...userSpec, role: { label: '角色', required: true, oneOf: site.roles } });
-    const id = await addUser(b, b.role); site.onRegister?.({ db }, id, b.role); audit(req.user, 'user.create', id); res.status(201).json({ id });
+    // 沒填密碼就產生一次性連結，由本人自行設定
+    const b = validate(req.body, { ...userSpec, password: { ...userSpec.password, required: false }, role: { label: '角色', required: true, oneOf: site.roles } });
+    const invite = !b.password; if (invite) b.password = crypto.randomBytes(24).toString('base64url');
+    const id = await addUser(b, b.role); site.onRegister?.({ db }, id, b.role); audit(req.user, 'user.create', id); res.status(201).json({ id, ...(invite && { path: passwordLink(id) }) });
   });
   api.patch('/admin/users/:id', admin, (req, res) => {
-    const u = db.prepare('SELECT * FROM users WHERE id=?').get(req.params.id); if (!u) throw new HttpError(404, '找不到使用者。');
+    const u = db.prepare("SELECT * FROM users WHERE id=? AND status<>'deleted'").get(req.params.id); if (!u) throw new HttpError(404, '找不到使用者。');
     const b = validate({ role: u.role, status: u.status, ...req.body }, { role: { label: '角色', required: true, oneOf: site.roles }, status: { label: '狀態', required: true, oneOf: ['active', 'frozen'] } });
     if (u.role === site.adminRole && u.status === 'active' && (b.role !== site.adminRole || b.status !== 'active') && admins() <= 1) throw new HttpError(409, '至少要保留一位啟用中的管理員。');
     db.prepare('UPDATE users SET role=?,status=? WHERE id=?').run(b.role, b.status, u.id);
@@ -173,7 +193,8 @@ export function createApp(site, { dataDir = 'data', aiClient, env = process.env,
     res.set('Cache-Control', f.scope === 'public' ? 'public, max-age=3600' : 'private, no-store');
     res.sendFile(path.resolve(filePath(f.id)));
   });
-  site.routes(ctx);
+  site.cms && installCms(ctx, site.cms);
+  site.routes?.(ctx);
   api.use((_q, _r, next) => next(new HttpError(404, '找不到這個功能。', 'NOT_FOUND')));
   app.use('/api', api);
   if (fs.existsSync(path.join(distDir, 'index.html'))) {

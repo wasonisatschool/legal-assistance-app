@@ -8,7 +8,7 @@ export function validate(body, spec) {
     let v = body?.[k]; const t = s.type ?? 'string'; const label = s.label ?? k;
     if (typeof v === 'string') v = v.trim();
     if (v === undefined || v === null || v === '') {
-      if (s.required) fields[k] = `請填寫${label}`; else out[k] = s.default ?? (t === 'array' ? [] : null);
+      if (s.required) fields[k] = `請填寫${label}`; else out[k] = s.default ?? (t === 'array' ? [] : t === 'boolean' ? false : null);
       continue;
     }
     if (['string', 'email', 'date'].includes(t)) {

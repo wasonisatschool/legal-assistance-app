@@ -25,6 +25,12 @@ test('註冊、登入、角色與凍結', async () => { const t = await boot(sit
   assert.equal((await t.client().post('/api/login', { email: 'x@y.co', password: PW })).status, 401);
   assert.equal((await t.admin.patch('/api/admin/users/1', { role: 'member' })).status, 409);
 } finally { await t.stop(); } });
+test('邀請連結只能用一次；刪除帳號會清掉個資', async () => { const t = await boot(site); try {
+  const r = (await t.admin.post('/api/admin/users', { role: 'member', email: 'inv@site.test', name: '受邀者' })).data; const token = r.path.split('#')[1];
+  const c = t.client(); assert.equal((await c.post('/api/set-password', { token, password: PW })).status, 200); assert.equal((await c.get('/api/session')).data.user.name, '受邀者');
+  assert.equal((await t.client().post('/api/set-password', { token, password: PW })).status, 410);
+  assert.equal((await t.admin.del(`/api/admin/users/${r.id}`)).status, 200); assert.equal((await c.get('/api/session')).data.user, null); assert.equal(JSON.stringify((await t.admin.get('/api/admin/users')).data).includes('inv@'), false); assert.equal((await t.admin.del('/api/admin/users/1')).status, 409);
+} finally { await t.stop(); } });
 test('跨來源寫入被擋', async () => { const t = await boot(site); try { assert.equal((await t.admin.post('/api/logout', {}, { origin: 'https://evil.example' })).status, 403); } finally { await t.stop(); } });
 test('檔案：類型檢查與私人存取', async () => { const t = await boot(site); try {
   const m = await t.user('member');
