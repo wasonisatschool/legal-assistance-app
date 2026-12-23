@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS ai_outputs(id INTEGER PRIMARY KEY, case_id INTEGER NO
 CREATE TABLE IF NOT EXISTS aid_forms(case_id INTEGER PRIMARY KEY REFERENCES cases(id) ON DELETE CASCADE, data TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS reviews(case_id INTEGER PRIMARY KEY REFERENCES cases(id) ON DELETE CASCADE, lawyer_id INTEGER NOT NULL, rating INTEGER NOT NULL, text TEXT);
 CREATE TABLE IF NOT EXISTS tickets(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), subject TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS seen(user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, kind TEXT NOT NULL, ref INTEGER NOT NULL, last INTEGER NOT NULL, PRIMARY KEY(user_id,kind,ref));
 CREATE TABLE IF NOT EXISTS ticket_messages(id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE, user_id INTEGER NOT NULL REFERENCES users(id), text TEXT NOT NULL, at TEXT NOT NULL DEFAULT (datetime('now')));`;
 
 const caseSpec = {
@@ -39,6 +40,16 @@ export default {
   schema, roles: ['admin', 'client', 'lawyer'], adminRole: 'admin', registerRoles: ['client', 'lawyer'],
   onRegister: ({ db }, id, role) => { if (role === 'lawyer') db.prepare('INSERT OR IGNORE INTO lawyers(user_id) VALUES(?)').run(id); },
   canReadFile: ({ db }, user, f) => { if (!user || f.scope !== 'case') return false; const c = db.prepare('SELECT * FROM cases WHERE id=?').get(f.scope_id); return Boolean(c && (c.client_id === user.id || c.lawyer_id === user.id)); },
+  // 本人刪除帳號：進行中的委託要先結案，避免另一方突然失去案件
+  onDelete({ db, HttpError }, u) {
+    if (db.prepare("SELECT 1 FROM cases WHERE status='active' AND (client_id=? OR lawyer_id=?)").get(u.id, u.id)) throw new HttpError(409, '還有進行中的委託。請先結案，再刪除帳號。');
+    const files = db.prepare("SELECT f.id FROM files f JOIN cases c ON c.id=f.scope_id WHERE f.scope='case' AND c.client_id=?").all(u.id).map((f) => f.id);
+    db.prepare('DELETE FROM cases WHERE client_id=?').run(u.id); db.prepare('DELETE FROM tickets WHERE user_id=?').run(u.id); db.prepare('DELETE FROM seen WHERE user_id=?').run(u.id);
+    db.prepare("UPDATE requests SET status='declined' WHERE lawyer_id=? AND status='pending'").run(u.id); db.prepare('DELETE FROM lawyers WHERE user_id=?').run(u.id); return files;
+  },
+  exportData({ db }, u) { const all = (s) => db.prepare(s).all(u.id);
+    return { 案件: all('SELECT * FROM cases WHERE client_id=?').map((c) => { const by = (s) => db.prepare(s).all(c.id); return { ...c, 時間軸: by('SELECT kind,date,text,at FROM events WHERE case_id=?'), 文件: by("SELECT name,size,created_at FROM files WHERE scope='case' AND scope_id=?"), AI整理: by('SELECT kind,question,output,at FROM ai_outputs WHERE case_id=?'), 法扶準備: by('SELECT data FROM aid_forms WHERE case_id=?').map((a) => JSON.parse(a.data))[0] ?? null }; }),
+      我的訊息: all('SELECT case_id,text,at FROM messages WHERE user_id=?'), 客服: all('SELECT t.subject,m.text,m.at FROM ticket_messages m JOIN tickets t ON t.id=m.ticket_id WHERE m.user_id=?'), 律師檔案: all('SELECT * FROM lawyers WHERE user_id=?')[0] ?? null }; },
   routes({ db, ai, api, need, limit, audit, validate, HttpError, saveFile, removeFile, rawBody }) {
     const q = (s, ...a) => db.prepare(s).get(...a), all = (s, ...a) => db.prepare(s).all(...a), run = (s, ...a) => db.prepare(s).run(...a);
     const text = (body, label, max = 3000) => validate(body, { text: { label, required: true, max } }).text;
@@ -79,19 +90,26 @@ export default {
     });
 
     // 案件
-    api.get('/cases', need('client', 'lawyer'), (req, res) => res.json(all('SELECT c.id,c.title,c.type,c.status,c.deadline,c.updated_at,l.name lawyer_name,u.name client_name FROM cases c JOIN users u ON u.id=c.client_id LEFT JOIN users l ON l.id=c.lawyer_id WHERE c.client_id=? OR c.lawyer_id=? ORDER BY c.status=\'closed\',c.updated_at DESC', req.user.id, req.user.id)));
+    const UNREAD = "(SELECT COUNT(*) FROM messages m WHERE m.case_id=c.id AND m.user_id<>? AND m.id>COALESCE((SELECT last FROM seen WHERE user_id=? AND kind='case' AND ref=c.id),0))";
+    const see = (u, kind, ref, last) => run('INSERT INTO seen VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET last=MAX(last,excluded.last)', u.id, kind, ref, last ?? 0);
+    const TUNREAD = "(SELECT COUNT(*) FROM ticket_messages m WHERE m.ticket_id=t.id AND m.user_id<>? AND m.id>COALESCE((SELECT last FROM seen WHERE user_id=? AND kind='ticket' AND ref=t.id),0))";
+    api.get('/alerts', need(), (req, res) => { const u = req.user.id, ad = req.user.role === 'admin'; res.json({ messages: q(`SELECT COALESCE(SUM(${UNREAD}),0) n FROM cases c WHERE c.client_id=? OR c.lawyer_id=?`, u, u, u, u).n, requests: q("SELECT COUNT(*) n FROM requests WHERE lawyer_id=? AND status='pending'", u).n, tickets: q(`SELECT COALESCE(SUM(${TUNREAD}),0) n FROM tickets t ${ad ? '' : 'WHERE t.user_id=?'}`, u, u, ...(ad ? [] : [u])).n }); });
+    api.get('/cases', need('client', 'lawyer'), (req, res) => res.json(all('SELECT c.id,c.title,c.type,c.status,c.deadline,c.updated_at,' + UNREAD + " unread,(SELECT status FROM requests r WHERE r.case_id=c.id ORDER BY r.status='pending' DESC,r.id DESC LIMIT 1)='declined' AND c.status='open' declined," + 'l.name lawyer_name,u.name client_name FROM cases c JOIN users u ON u.id=c.client_id LEFT JOIN users l ON l.id=c.lawyer_id WHERE c.client_id=? OR c.lawyer_id=? ORDER BY c.status=\'closed\',c.updated_at DESC', req.user.id, req.user.id, req.user.id, req.user.id)));
     api.post('/cases', need('client'), (req, res) => {
       const b = validate(req.body, caseSpec);
       const id = run('INSERT INTO cases(client_id,type,title,description,opponent,occurred,actions,goal,deadline,city,ai_consent) VALUES(?,?,?,?,?,?,?,?,?,?,?)', req.user.id, b.type, b.title, b.description, b.opponent, b.occurred, b.actions, b.goal, b.deadline, b.city, b.ai_consent ? 1 : 0).lastInsertRowid;
       event(id, req.user, 'system', '建立案件'); res.status(201).json({ id });
     });
     api.get('/cases/:id', need('client', 'lawyer'), (req, res) => { const c = load(req);
-      res.json({ ...c, ai_consent: Boolean(c.ai_consent), mine: c.client_id === req.user.id, client_name: q('SELECT name FROM users WHERE id=?', c.client_id).name, lawyer_name: c.lawyer_id ? q('SELECT name FROM users WHERE id=?', c.lawyer_id).name : null,
+      res.json({ ...c, unread: q(`SELECT ${UNREAD} n FROM cases c WHERE c.id=?`, req.user.id, req.user.id, c.id).n, ai_consent: Boolean(c.ai_consent), mine: c.client_id === req.user.id, client_name: q('SELECT name FROM users WHERE id=?', c.client_id).name, lawyer_name: c.lawyer_id ? q('SELECT name FROM users WHERE id=?', c.lawyer_id).name : null,
         events: all('SELECT e.*,u.name user_name FROM events e LEFT JOIN users u ON u.id=e.user_id WHERE case_id=? ORDER BY COALESCE(date,at) DESC,e.id DESC', c.id), files: all("SELECT id,name,size,mime,owner_id,created_at FROM files WHERE scope='case' AND scope_id=? ORDER BY created_at DESC", c.id),
         messages: all('SELECT m.*,u.name user_name FROM messages m JOIN users u ON u.id=m.user_id WHERE case_id=? ORDER BY m.id', c.id), requests: all('SELECT r.*,u.name lawyer_name FROM requests r JOIN users u ON u.id=r.lawyer_id WHERE case_id=? ORDER BY r.id DESC', c.id),
         ai: all('SELECT * FROM ai_outputs WHERE case_id=? ORDER BY id DESC', c.id), aid: JSON.parse(q('SELECT data FROM aid_forms WHERE case_id=?', c.id)?.data ?? 'null'), review: q('SELECT rating,text FROM reviews WHERE case_id=?', c.id) ?? null }); });
     api.put('/cases/:id', need('client'), (req, res) => { const c = open(load(req, 'client')); const b = validate(req.body, caseSpec);
       run("UPDATE cases SET type=?,title=?,description=?,opponent=?,occurred=?,actions=?,goal=?,deadline=?,city=?,ai_consent=?,updated_at=datetime('now') WHERE id=?", b.type, b.title, b.description, b.opponent, b.occurred, b.actions, b.goal, b.deadline, b.city, b.ai_consent ? 1 : 0, c.id); event(c.id, req.user, 'system', '更新案件資料'); res.json({ ok: true }); });
+    api.post('/cases/:id/seen', need('client', 'lawyer'), (req, res) => { const c = load(req); see(req.user, 'case', c.id, q('SELECT MAX(id) n FROM messages WHERE case_id=?', c.id).n); res.json({ ok: true }); });
+    api.delete('/cases/:id', need('client'), (req, res) => { const c = load(req, 'client'); if (c.status === 'active') throw new HttpError(409, '律師還在處理這個案件。請先結案，再刪除。');
+      const files = all("SELECT id FROM files WHERE scope='case' AND scope_id=?", c.id); run('DELETE FROM cases WHERE id=?', c.id); files.forEach((f) => removeFile(f.id)); audit(req.user, 'case.delete', c.id); res.json({ ok: true }); });
     api.post('/cases/:id/close', need('client', 'lawyer'), (req, res) => { const c = open(load(req)); run("UPDATE cases SET status='closed' WHERE id=?", c.id); run("UPDATE requests SET status='withdrawn' WHERE case_id=? AND status='pending'", c.id); event(c.id, req.user, 'system', '案件結案'); res.json({ ok: true }); });
     api.post('/cases/:id/reopen', need('client'), (req, res) => { const c = load(req, 'client'); if (c.status !== 'closed') throw new HttpError(409, '案件尚未結案。'); run('UPDATE cases SET status=? WHERE id=?', c.lawyer_id ? 'active' : 'open', c.id); event(c.id, req.user, 'system', '重新開啟案件'); res.json({ ok: true }); });
     api.post('/cases/:id/events', need('client', 'lawyer'), (req, res) => { const c = open(load(req)); const b = validate(req.body, { kind: { label: '類型', required: true, oneOf: ['note', 'hearing'] }, date: { label: '日期', type: 'date', required: true }, text: { label: '內容', required: true, max: 1000 } }); event(c.id, req.user, b.kind, b.text, b.date); res.status(201).json({ ok: true }); });
@@ -128,9 +146,10 @@ export default {
 
     // 真人客服
     const ticket = (req) => { const t = q('SELECT * FROM tickets WHERE id=?', req.params.id); if (!t || (t.user_id !== req.user.id && req.user.role !== 'admin')) throw new HttpError(404, '找不到客服紀錄。'); return t; };
-    api.get('/tickets', need(), (req, res) => res.json(all(`SELECT t.*,u.name user_name,(SELECT text FROM ticket_messages m WHERE m.ticket_id=t.id ORDER BY m.id DESC LIMIT 1) last FROM tickets t JOIN users u ON u.id=t.user_id ${req.user.role === 'admin' ? '' : 'WHERE t.user_id=' + Number(req.user.id)} ORDER BY t.status='closed',t.id DESC`)));
+    api.get('/tickets', need(), (req, res) => res.json(all(`SELECT t.*,u.name user_name,${TUNREAD} unread,(SELECT text FROM ticket_messages m WHERE m.ticket_id=t.id ORDER BY m.id DESC LIMIT 1) last FROM tickets t JOIN users u ON u.id=t.user_id ${req.user.role === 'admin' ? '' : 'WHERE t.user_id=' + Number(req.user.id)} ORDER BY t.status='closed',t.id DESC`, req.user.id, req.user.id)));
     api.post('/tickets', need(), limit('ticket', 10, 60), (req, res) => { const b = validate(req.body, { subject: { label: '主旨', required: true, max: 100 }, text: { label: '內容', required: true, max: 2000 } }); const id = run('INSERT INTO tickets(user_id,subject) VALUES(?,?)', req.user.id, b.subject).lastInsertRowid; run('INSERT INTO ticket_messages(ticket_id,user_id,text) VALUES(?,?,?)', id, req.user.id, b.text); res.status(201).json({ id }); });
     api.get('/tickets/:id', need(), (req, res) => { const t = ticket(req); res.json({ ...t, messages: all('SELECT m.*,u.name user_name,u.role FROM ticket_messages m JOIN users u ON u.id=m.user_id WHERE ticket_id=? ORDER BY m.id', t.id) }); });
+    api.post('/tickets/:id/seen', need(), (req, res) => { const t = ticket(req); see(req.user, 'ticket', t.id, q('SELECT MAX(id) n FROM ticket_messages WHERE ticket_id=?', t.id).n); res.json({ ok: true }); });
     api.post('/tickets/:id/messages', need(), (req, res) => { const t = ticket(req); run('INSERT INTO ticket_messages(ticket_id,user_id,text) VALUES(?,?,?)', t.id, req.user.id, text(req.body, '訊息', 2000)); run("UPDATE tickets SET status='open' WHERE id=?", t.id); res.status(201).json({ ok: true }); });
     api.post('/tickets/:id/close', need(), (req, res) => { run("UPDATE tickets SET status='closed' WHERE id=?", ticket(req).id); res.json({ ok: true }); });
     api.get('/admin/stats', need('admin'), (_r, res) => res.json({ cases: all('SELECT status,COUNT(*) n FROM cases GROUP BY status'), pendingLawyers: q("SELECT COUNT(*) n FROM lawyers WHERE verified='pending'").n, openTickets: q("SELECT COUNT(*) n FROM tickets WHERE status='open'").n, users: all('SELECT role,COUNT(*) n FROM users GROUP BY role') }));
